@@ -1,4 +1,4 @@
-# Speech Emotion Recognition Using Cluster-Guided Whisper Fine-Tuning and Linear Recurrent Units
+# Cluster-Guided Fine-Tuning of Whisper with Linear Recurrent Units for Speech Emotion Recognition
 
 This repository contains the implementation of a speech emotion recognition (SER) framework combining **Whisper**, **Cluster-Guided Fine-Tuning (CGFT)**, and **Linear Recurrent Units (LRUs)**. The method first performs supervised fine-tuning of Whisper, then generates clustering-based pseudo-labels for further encoder fine-tuning, and finally jointly trains the adapted Whisper encoder and an LRU-based classifier.
 
