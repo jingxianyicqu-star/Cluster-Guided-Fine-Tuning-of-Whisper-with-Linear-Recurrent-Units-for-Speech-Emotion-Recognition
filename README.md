@@ -9,15 +9,16 @@ Experiments are reported on two benchmark SER datasets: **IEMOCAP** and **SAVEE*
 | Dataset | Emotion Classes | Utterances | Reported Evaluation Protocol |
 | :--- | :---: | ---: | :--- |
 | IEMOCAP | 4 | 5,531 | Five-fold cross-validation |
-| SAVEE | 7 | 480 | Ten-fold cross-validation |
+| SAVEE | 4 | 300 | Four-fold speaker-independent cross-validation |
 
 For **IEMOCAP**, the four classes are **angry, happy, sad, and neutral**, with *happy* and *excited* merged into the happy class. Under the reported LOSO protocol, each of the five recording sessions is used once as the held-out test session.
 
-For **SAVEE**, all seven original emotion classes are used: **anger, disgust, fear, happiness, neutral, sadness, and surprise**. The reported evaluation uses **ten-fold cross-validation**. 
+For **SAVEE**, four emotion classes are retained: **angry, happy, sad, and neutral**, resulting in 300 utterances from four speakers. We adopt **four-fold speaker-independent cross-validation** under the leave-one-speaker-out (LOSO) protocol, where each speaker is held out once for testing and the remaining three speakers are used for training and validation.
 
 Audio recordings must be **prepared at 16 kHz before running the scripts**. Each stage then normalizes the waveform length to **30 seconds**: shorter utterances are zero-padded at the end, and utterances longer than 30 seconds are center-cropped. A validity mask is used to distinguish speech tokens from padding where applicable. 
 
-The supervised stages use a `Train` split supplied by an external label JSON file, and subdivide that split approximately **80%/20%** into optimization and validation subsets. The final supervised stage also reads an external `Test` split. The outer folds (IEMOCAP sessions or SAVEE ten-fold partitions) must be constructed separately, with no overlap between the `Train` and `Test` partitions for a given fold.
+The supervised stages use a `Train` split supplied by an external label JSON file, and subdivide that split approximately **80%/20%** into training and validation subsets. The final supervised stage also reads an external `Test` split. The outer folds (IEMOCAP session-wise folds or SAVEE speaker-wise folds) must be constructed separately. For each fold, the speakers in the `Test` partition must not appear
+in the `Train` partition, ensuring speaker-independent evaluation.
 
 Raw datasets and audio recordings are **not distributed** with this repository. Obtain the datasets through their authorized sources, prepare the audio files, and supply the corresponding fold-specific label files.
 
@@ -38,7 +39,7 @@ The upstream model is **`openai/whisper-small`**. Speech representations are ext
 
 **Stage 1** uses **temporal average pooling** and a two-layer **MLP** on top of Whisper Layer 11. It is trained with class-weighted cross-entropy.
 
-**Stage 2** loads the Whisper weights from the Stage 1 checkpoint and extracts Layer-11 representations from the designated `Train` partition. It samples **30% of valid encoder tokens per utterance** for fitting FAISS **CPU** K-means. The uploaded implementation uses three cluster sizes, **`K = [512, 1024, 2048]`**, with **200 K-means iterations**. The Stage 1 representations are computed during Stage 2; a separately saved feature file is not required.
+**Stage 2** loads the Whisper weights from the Stage 1 checkpoint and extracts Layer-11 representations from the designated `Train` partition. It samples **30% of valid encoder tokens per utterance** for fitting FAISS **CPU** K-means. We use three cluster sizes for each dataset: **`K = [512, 1024, 2048]`** for IEMOCAP and **`K = [32, 64, 128]`** for SAVEE, with **200 K-means iterations**. The Stage 1 representations are computed during Stage 2; a separately saved feature file is not required.
 
 **Stage 3** starts from the Stage 1 Whisper weights and predicts the Stage 2 cluster pseudo-labels using **three cluster-prediction heads**. A learnable mask token is injected **after encoder Layer 7**. The code sets the masking target to **6% of valid tokens**, using non-overlapping spans with lengths randomly sampled from **5 to 14 tokens** (`MASK_SPAN = 10` is the nominal setting). The loss is computed at masked, valid positions and combines the three heads using normalized weights proportional to `1 / log(K)`. **No ground-truth emotion labels are directly used in this stage.**
 
@@ -145,7 +146,7 @@ Stage 4 reports **weighted accuracy (`test_WA`)** and **unweighted accuracy (`te
 
 ### **6. Dataset-specific configuration**
 
-The provided scripts are configured primarily for **IEMOCAP Session 1**, not as separate ready-to-run IEMOCAP and SAVEE implementations. To run all folds, repeat the four stages with correctly matched data partitions, checkpoint paths and output folders. For **SAVEE seven-class ten-fold cross-validation**, prepare ten external fold label files and update each stage for each fold. If the SAVEE experiment uses a different cluster-size configuration, change `KS` consistently in **both** Stage 2 and Stage 3, and regenerate the pseudo-labels. 
+The provided scripts are configured primarily for **IEMOCAP Session 1**, not as separate ready-to-run IEMOCAP and SAVEE implementations. To run all folds, repeat the four stages with correctly matched data partitions, checkpoint paths and output folders. For **SAVEE four-class speaker-independent cross-validation**, prepare four external fold label files following the leave-one-speaker-out (LOSO) protocol. In each fold, one speaker is held out for testing, while the remaining three speakers are use for training and validation. If the SAVEE experiment uses a different cluster-size configuration, change `KS` consistently in **both** Stage 2 and Stage 3, and regenerate the pseudo-labels for each fold. 
 
 **Random Seeds.** We use five random seeds (42, 43, 44, 45, and 46) in our experiments. The provided scripts do not automatically iterate over these seeds. To reproduce the experiments, users need to manually change the random seed in the corresponding scripts before each run.
 
@@ -176,6 +177,6 @@ The following are the **reported experimental results**, rather than values reco
 | Dataset | Evaluation Protocol | UA (%) | WA (%) |
 | :--- | :--- | ---: | ---: |
 | IEMOCAP | Four-class, five-fold cross-validation | **77.45** | **78.03** |
-| SAVEE | Seven-class, ten-fold cross-validation | **87.13** | **88.02** |
+| SAVEE | Seven-class, ten-fold cross-validation | **86.97** | **87.54** |
 
 These aggregate results require the corresponding fold-specific experiment outputs for independent verification. The provided Stage 4 script evaluates a configured fold and prints/logs its metrics; it does not itself produce the above cross-validation summary table. The fold-level predictions, model weights, and full dataset-preparation code are not included in the four uploaded scripts.
