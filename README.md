@@ -9,11 +9,11 @@ Experiments are reported on two benchmark SER datasets: **IEMOCAP** and **SAVEE*
 | Dataset | Emotion Classes | Utterances | Reported Evaluation Protocol |
 | :--- | :---: | ---: | :--- |
 | IEMOCAP | 4 | 5,531 | Five-fold cross-validation |
-| SAVEE | 4 | 300 | Four-fold speaker-independent cross-validation |
+| SAVEE | 7 | 480 | Four-fold speaker-independent cross-validation |
 
 For **IEMOCAP**, the four classes are **angry, happy, sad, and neutral**, with *happy* and *excited* merged into the happy class. Under the reported LOSO protocol, each of the five recording sessions is used once as the held-out test session.
 
-For **SAVEE**, four emotion classes are retained: **angry, happy, sad, and neutral**, resulting in 300 utterances from four speakers. We adopt **four-fold speaker-independent cross-validation** under the leave-one-speaker-out (LOSO) protocol, where each speaker is held out once for testing and the remaining three speakers are used for training and validation.
+For **SAVEE**, all seven emotion classes are retained: **angry, disgust, fear, happy, sad, surprise, and neutral**, resulting in 480 utterances from four male English speakers. We adopt **four-fold speaker-independent cross-validation** under the leave-one-speaker-out (LOSO) protocol, where each speaker is held out once for testing and the utterances from the remaining three speakers are split into training and validation sets with an 8:2 ratio.
 
 Audio recordings must be **prepared at 16 kHz before running the scripts**. Each stage then normalizes the waveform length to **30 seconds**: shorter utterances are zero-padded at the end, and utterances longer than 30 seconds are center-cropped. A validity mask is used to distinguish speech tokens from padding where applicable. 
 
@@ -34,7 +34,7 @@ The framework is implemented in four sequential Python scripts:
 | Stage 4 | `Stage4_Joint_Training_with_LRU.py` | Joint Whisper–LRU fine-tuning and emotion classification |
 
 
-The upstream model is **`openai/whisper-small`**. Speech representations are extracted from **encoder Layer 11**. For the IEMOCAP experiments, **encoder Layers 8–11** are fine-tuned, while the other encoder layers remain frozen. For the SAVEE experiments, **encoder Layers9–11** are fine-tuned, while the other encoder layers remain frozen. 
+The upstream model is **`openai/whisper-small`**. Speech representations are extracted from **encoder Layer 11**. For the IEMOCAP experiments, **encoder Layers 8–11** are fine-tuned, while the other encoder layers remain frozen. For the SAVEE experiments, **encoder Layers 9–11** are fine-tuned, while the other encoder layers remain frozen. 
 
 
 **Stage 1** uses **temporal average pooling** and a two-layer **MLP** on top of Whisper Layer 11. It is trained with class-weighted cross-entropy.
@@ -84,7 +84,7 @@ Before running, edit the constants near the beginning of `Stage2_Pseudo_Label_Ge
 - `LABELPATH`: path to the **same fold's** label JSON.
 - `INIT_CKPT`: Stage 1 checkpoint selected for that fold.
 - `OUTPUTDIR`: output directory for pseudo-label files.
-- `KS`: cluster sizes (the supplied implementation uses `[512, 1024, 2048]`).
+- `KS`: cluster sizes. Use `[512, 1024, 2048]` for IEMOCAP and `[32, 64, 128]` for SAVEE.
 
 Then run:
 
@@ -146,7 +146,11 @@ Stage 4 reports **weighted accuracy (`test_WA`)** and **unweighted accuracy (`te
 
 ### **6. Dataset-specific configuration**
 
-The provided scripts are configured primarily for **IEMOCAP Session 1**, not as separate ready-to-run IEMOCAP and SAVEE implementations. To run all folds, repeat the four stages with correctly matched data partitions, checkpoint paths and output folders. For **SAVEE four-class speaker-independent cross-validation**, prepare four external fold label files following the leave-one-speaker-out (LOSO) protocol. In each fold, one speaker is held out for testing, while the remaining three speakers are use for training and validation. If the SAVEE experiment uses a different cluster-size configuration, change `KS` consistently in **both** Stage 2 and Stage 3, and regenerate the pseudo-labels for each fold. 
+The provided scripts are configured primarily for **IEMOCAP Session 1**, not as separate ready-to-run IEMOCAP and SAVEE implementations. To run all folds, repeat the four stages with correctly matched data partitions, checkpoint paths, and output folders.
+
+For **SAVEE seven-class, four-fold speaker-independent cross-validation**, prepare four external fold label files following the leave-one-speaker-out (LOSO) protocol. Each fold contains 120 utterances from one held-out speaker for testing and 360 utterances from the remaining three speakers for training and validation. The training and validation sets are split with an 8:2 ratio.
+
+For SAVEE, set `KS = [32, 64, 128]` consistently in **both** Stage 2 and Stage 3, fine-tune Whisper encoder Layers **9–11**, and configure the emotion classifiers in Stage 1 and Stage 4 for seven emotion classes. Regenerate the pseudo-labels independently for each fold.
 
 **Random Seeds.** We use five random seeds (42, 43, 44, 45, and 46) in our experiments. The provided scripts do not automatically iterate over these seeds. To reproduce the experiments, users need to manually change the random seed in the corresponding scripts before each run.
 
@@ -177,6 +181,6 @@ The following are the **reported experimental results**, rather than values reco
 | Dataset | Evaluation Protocol | UA (%) | WA (%) |
 | :--- | :--- | ---: | ---: |
 | IEMOCAP | Four-class, five-fold cross-validation | **77.45** | **78.03** |
-| SAVEE | Seven-class, ten-fold cross-validation | **86.97** | **87.54** |
+| SAVEE | Seven-class, four-fold speaker-independent cross-validation | **86.97** | **87.54** |
 
 These aggregate results require the corresponding fold-specific experiment outputs for independent verification. The provided Stage 4 script evaluates a configured fold and prints/logs its metrics; it does not itself produce the above cross-validation summary table. The fold-level predictions, model weights, and full dataset-preparation code are not included in the four uploaded scripts.
