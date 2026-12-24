@@ -1,0 +1,9 @@
+dataset: IEMOCAP
+audio: dataset/Audio_16k
+labels: dataset/labels_sess
+folds: 5
+classes: 4
+first_layer: 8
+clusters: [512, 1024, 2048]
+seeds: [42, 43, 44, 45, 46]
+mask_ratio: 0.06

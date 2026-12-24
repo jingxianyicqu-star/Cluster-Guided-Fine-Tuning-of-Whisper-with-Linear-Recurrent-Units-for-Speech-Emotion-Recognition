@@ -1,0 +1,10 @@
+dataset: SAVEE
+audio: Dataset_SAVEE/Audio_16k
+labels: Dataset_SAVEE/labels_sess
+speakers: [DC, JE, JK, KL]
+folds: 4
+classes: 7
+first_layer: 9
+clusters: [32, 64, 128]
+seeds: [42, 43, 44, 45, 46]
+mask_ratio: 0.06
