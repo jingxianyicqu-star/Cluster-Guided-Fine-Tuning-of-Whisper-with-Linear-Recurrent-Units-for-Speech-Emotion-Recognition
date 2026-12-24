@@ -1,3 +1,6 @@
+
+import argparse
+from fractions import Fraction
 import os
 import json
 import math
@@ -60,7 +63,7 @@ MASK_INJECT_AFTER_LAYER = 7
 
 KS = [512, 1024, 2048]
 
-BATCH_SIZE = 8
+BATCH_SIZE = 16
 NUM_WORKERS = 8
 TRAINING_STEP = 20000
 PRECISION = 16
@@ -73,7 +76,7 @@ SEED = 42
 
 MASK_PROB = 0.06
 MASK_SPAN_MIN = 5
-MASK_SPAN_MAX = 14  # 每段随机取 5–14 个 token（包含两端）。
+MASK_SPAN_MAX = 14  # 候选长度为 5–14，实际长度受剩余预算与可用连续区间限制。
 
 HEAD_DROPOUT = 0.2
 LABEL_SMOOTHING = 0.05
@@ -200,61 +203,54 @@ def zero_pad_or_center_crop_to_30s(wav: np.ndarray, valid_len: int):
 # Mask generation
 # ============================================================
 
+def _sample_span_mask(valid, ratio, rng):
+    """按句精确掩盖 floor(L * ratio) 个有效位置。支持内部有空洞的布尔掩码。"""
+    if valid.ndim != 2:
+        raise ValueError("Expected [batch, tokens] validity mask")
+    if not 0 < ratio < 1:
+        raise ValueError("Mask ratio must be between 0 and 1")
+    if not 1 <= MASK_SPAN_MIN <= MASK_SPAN_MAX:
+        raise ValueError("Invalid span range")
+    # 避免浮点乘法令整数边界少一个 token。
+    rate = Fraction(str(ratio))
+    result = np.zeros(valid.shape, dtype=np.bool_)
+    for row, selected in zip(valid, result):
+        n = int(np.count_nonzero(row))
+        budget = n * rate.numerator // rate.denominator
+        if budget == 0:
+            continue
+        # 维护可用的连续区间 [left, right)，只从合法起点采样，无重试上限。
+        edges = np.flatnonzero(np.diff(np.asarray(row, dtype=np.int8),
+                                       prepend=0, append=0))
+        free = list(zip(edges[::2].tolist(), edges[1::2].tolist()))
+        remaining = budget
+        while remaining:
+            proposed = int(rng.integers(MASK_SPAN_MIN, MASK_SPAN_MAX + 1))
+            width = min(proposed, remaining, max(r - l for l, r in free))
+            counts = [max(0, r - l - width + 1) for l, r in free]
+            offset = int(rng.integers(sum(counts)))
+            for i, count in enumerate(counts):
+                if offset < count:
+                    break
+                offset -= count
+            left, right = free.pop(i)
+            start = left + offset
+            end = start + width
+            selected[start:end] = True
+            if left < start:
+                free.append((left, start))
+            if end < right:
+                free.append((end, right))
+            remaining -= width
+    return result
+
+
 def make_time_mask_tok_valid(valid_mask_tok: torch.Tensor) -> torch.Tensor:
-    """
-    在有效 token 区域生成 span masking。
-
-    最终配置：MASK_PROB=0.06，每段随机取 5–14 个 token。
-    不同 span 不重叠。
-    """
-    if valid_mask_tok.dim() != 2:
-        raise ValueError("[Stage3] valid_mask_tok 必须是 [B,T]。")
-
-    batch_size, token_length = valid_mask_tok.shape
-    device = valid_mask_tok.device
-    mask = torch.zeros(
-        batch_size, token_length, dtype=torch.bool, device=device
-    )
-
-    for b in range(batch_size):
-        valid_len = int(valid_mask_tok[b].long().sum().item())
-        valid_len = max(1, min(valid_len, token_length))
-
-        if valid_len <= 1:
-            continue
-
-        num_mask = int(valid_len * MASK_PROB)
-        if num_mask <= 0:
-            continue
-
-        masked = 0
-        tries = 0
-
-        while masked < num_mask and tries < 10 * num_mask:
-            span = int(
-                torch.randint(
-                    MASK_SPAN_MIN, MASK_SPAN_MAX + 1,
-                    (1,), device=device
-                ).item()
-            )
-            span = min(span, valid_len)
-
-            start_max = max(1, valid_len - span + 1)
-            start = int(
-                torch.randint(
-                    0, start_max, (1,), device=device
-                ).item()
-            )
-            end = min(valid_len, start + span)
-
-            if mask[b, start:end].any():
-                tries += 1
-                continue
-
-            mask[b, start:end] = True
-            masked += end - start
-
-    return mask & valid_mask_tok
+    """用 PyTorch 的已设种子随机流派生批次种子，避开每个片段的 GPU 同步。"""
+    valid = valid_mask_tok.detach().to(device="cpu", dtype=torch.bool).numpy()
+    seed = int(torch.randint(0, 2**63 - 1, (), dtype=torch.int64, device="cpu"))
+    mask = _sample_span_mask(valid, MASK_PROB, np.random.default_rng(seed))
+    return torch.from_numpy(mask).to(device=valid_mask_tok.device)
 
 
 # ============================================================
@@ -321,6 +317,7 @@ class WhisperPTAPTModule(pl.LightningModule):
     def __init__(self):
         super().__init__()
 
+        self._coverage = {}
         self.batch_size = BATCH_SIZE
         self.num_workers = NUM_WORKERS
         self.maxstep = TRAINING_STEP
@@ -796,6 +793,32 @@ class WhisperPTAPTModule(pl.LightningModule):
     # Train / validation
     # --------------------------------------------------------
 
+    def _record_coverage(self, split, valid, masked):
+        # 分子、分母分别累加，避免短句、长句或尾批被赋予相同权重。
+        counts = torch.stack((masked.sum(), valid.sum())).detach()
+        self._coverage[split].add_(counts)
+
+    def _report_coverage(self, split):
+        n_mask, n_valid = self._coverage[split].tolist()
+        if not n_valid or not n_mask:
+            raise RuntimeError(f"[Stage3] {split}: no masked tokens. Check valid lengths and mask ratio.")
+        pct = 100.0 * n_mask / n_valid
+        self.log(f"{split}_mask_pct", pct, on_step=False, on_epoch=True)
+        print(f"[Stage3] epoch={self.current_epoch} {split} "
+              f"target={MASK_PROB:.2%}, actual={pct:.4f}% ({n_mask}/{n_valid})")
+
+    def on_train_epoch_start(self):
+        self._coverage["train"] = torch.zeros(2, dtype=torch.long, device=self.device)
+
+    def on_validation_epoch_start(self):
+        self._coverage["val"] = torch.zeros(2, dtype=torch.long, device=self.device)
+
+    def on_train_epoch_end(self):
+        self._report_coverage("train")
+
+    def on_validation_epoch_end(self):
+        self._report_coverage("val")
+
     def training_step(self, batch, batch_idx):
         wav_batch, label_batch, valid_mask, _names = batch
         wav_batch = wav_batch.to(self.device)
@@ -803,6 +826,7 @@ class WhisperPTAPTModule(pl.LightningModule):
         valid_mask = valid_mask.to(self.device)
 
         mask_tok = make_time_mask_tok_valid(valid_mask)
+        self._record_coverage("train", valid_mask, mask_tok)
 
         # AMP 由 Lightning Trainer(precision="16-mixed") 统一管理。
         reps = self.encode_with_hidden_mask(
@@ -833,6 +857,7 @@ class WhisperPTAPTModule(pl.LightningModule):
         valid_mask = valid_mask.to(self.device)
 
         mask_tok = make_time_mask_tok_valid(valid_mask)
+        self._record_coverage("val", valid_mask, mask_tok)
         reps = self.encode_with_hidden_mask(
             wav_batch,
             mask_tok,
@@ -860,6 +885,17 @@ class WhisperPTAPTModule(pl.LightningModule):
 # ============================================================
 
 def main():
+    global MASK_PROB, SAVING_PATH, STAGE1_CKPT_PATH
+    parser = argparse.ArgumentParser(description="Whisper CGFT Stage 3")
+    parser.add_argument("--mask-ratio", type=float, default=MASK_PROB,
+                        help="Fraction of valid tokens per utterance, e.g. 0.04, 0.06 or 0.08")
+    parser.add_argument("--stage1-ckpt", default=STAGE1_CKPT_PATH)
+    args = parser.parse_args()
+    if not 0 < args.mask_ratio < 1:
+        parser.error("Expected 0 < --mask-ratio < 1")
+    STAGE1_CKPT_PATH = args.stage1_ckpt
+    MASK_PROB = args.mask_ratio
+    SAVING_PATH = os.path.join(SAVING_PATH, f"exact_mask_{MASK_PROB}_seed{SEED}")
     os.makedirs(SAVING_PATH, exist_ok=True)
 
     pl.seed_everything(SEED, workers=True)
@@ -877,9 +913,9 @@ def main():
         f"[Stage3] Mask injection after Layer "
         f"{MASK_INJECT_AFTER_LAYER}"
     )
-    print(f"[Stage3] Mask prob = {MASK_PROB}")
+    print(f"[Stage3] Target masking ratio = {MASK_PROB}")
     print(
-        f"[Stage3] Random mask span = "
+        f"[Stage3] Proposed span (clipped to budget and free run) = "
         f"{MASK_SPAN_MIN}–{MASK_SPAN_MAX} tokens"
     )
     print(f"[Stage3] K = {KS}")
