@@ -181,6 +181,6 @@ The following are the **reported experimental results**, rather than values reco
 | Dataset | Evaluation Protocol | UA (%) | WA (%) |
 | :--- | :--- | ---: | ---: |
 | IEMOCAP | Four-class, five-fold cross-validation | **77.45** | **78.03** |
-| SAVEE | Seven-class, four-fold speaker-independent cross-validation | **86.97** | **87.54** |
+| SAVEE | Seven-class, four-fold speaker-independent cross-validation | **86.98** | **87.54** |
 
 These aggregate results require the corresponding fold-specific experiment outputs for independent verification. The provided Stage 4 script evaluates a configured fold and prints/logs its metrics; it does not itself produce the above cross-validation summary table. The fold-level predictions, model weights, and full dataset-preparation code are not included in the four uploaded scripts.
