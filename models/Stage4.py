@@ -1,4 +1,3 @@
-
 import os
 os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
 import math
@@ -235,6 +234,11 @@ class PretrainEmoDataset(data.Dataset):
         self.datasetbase = [
             name for name in os.listdir(datadir) if name in self.label
         ]
+        if split == "Train":
+            # Match Stage 3's canonical filename order before random_split.
+            self.datasetbase.sort()
+            if len(self.datasetbase) != len(self.label):
+                raise ValueError("Missing Train audio files would change the cross-stage split.")
         self.dataset = [
             os.path.join(datadir, name) for name in self.datasetbase
         ]
@@ -788,7 +792,7 @@ class WhisperLRUDownstreamClassifier(pl.LightningModule):
         if n_total < 2:
             raise ValueError(f"[Stage4] Train split too small: N={n_total}")
 
-        n_train = int(round(n_total * VALID_SPLIT))
+        n_train = int(n_total * VALID_SPLIT)
         n_train = min(max(1, n_train), n_total - 1)
         n_val = n_total - n_train
 

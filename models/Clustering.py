@@ -95,6 +95,7 @@ FAISS_MAX_POINTS_PER_CENTROID = 2000
 FAISS_VERBOSE = False
 
 SEED = 42
+VALID_SPLIT = 0.8  # Training fraction, as in Stages 1, 3 and 4.
 IGNORE_INDEX = -100
 
 
@@ -520,8 +521,18 @@ def build_train_loader() -> data.DataLoader:
         split="Train",
     )
 
-    return data.DataLoader(
+    # Fit KMeans only on the same inner training subset as Stages 1, 3 and 4.
+    # build_infer_loader still assigns fixed centroids to both Train and Val.
+    dataset.files.sort()
+    n_train = int(len(dataset) * VALID_SPLIT)
+    train_subset, _ = data.random_split(
         dataset,
+        [n_train, len(dataset) - n_train],
+        generator=torch.Generator().manual_seed(SEED),
+    )
+
+    return data.DataLoader(
+        train_subset,
         batch_size=BATCH_SIZE,
         shuffle=True,
         num_workers=NUM_WORKERS,

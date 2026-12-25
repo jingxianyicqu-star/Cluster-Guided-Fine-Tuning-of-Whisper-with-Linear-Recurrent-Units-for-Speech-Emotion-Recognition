@@ -228,6 +228,11 @@ class PretrainEmoDataset(data.Dataset):
 
         datadir = datadir.rstrip("/")
         self.datasetbase = [x for x in os.listdir(datadir) if x in self.label]
+        if split == "Train":
+            # Match Stage 3's canonical filename order before random_split.
+            self.datasetbase.sort()
+            if len(self.datasetbase) != len(self.label):
+                raise ValueError("Missing Train audio files would change the cross-stage split.")
         self.dataset = [os.path.join(datadir, x) for x in self.datasetbase]
 
         if len(self.label) == 0:
