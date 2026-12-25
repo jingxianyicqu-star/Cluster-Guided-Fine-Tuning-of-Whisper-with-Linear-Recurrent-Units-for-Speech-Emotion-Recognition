@@ -465,22 +465,25 @@ class WhisperPTAPTModule(pl.LightningModule):
     # --------------------------------------------------------
 
     @staticmethod
-    def _get_positional_embedding(encoder, input_shape, device, dtype):
-        """保留轻量兼容逻辑，适配不同 transformers 版本。"""
-        if not hasattr(encoder, "embed_positions"):
-            return None
+        @staticmethod
+    def _get_positional_embedding(
+        encoder,
+        input_shape,
+        device,
+        dtype,
+    ):
+        """Return Whisper encoder positional embeddings."""
 
-        try:
-            pos = encoder.embed_positions(input_shape)
-        except TypeError:
-            dummy = torch.zeros(
-                input_shape,
-                dtype=torch.long,
-                device=device,
-            )
-            pos = encoder.embed_positions(dummy)
+        token_length = int(input_shape[1])
 
-        return pos.to(device=device, dtype=dtype)
+        positional = (
+            encoder.embed_positions.weight[:token_length]
+        )
+
+        return positional.unsqueeze(0).to(
+            device=device,
+            dtype=dtype,
+        )
 
     @staticmethod
     def _build_additive_attention_mask(valid_mask_tok, dtype, device):
