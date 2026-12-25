@@ -716,19 +716,11 @@ def fit_faiss_kmeans(
         nredo=FAISS_NREDO,
         verbose=FAISS_VERBOSE,
         gpu=False,
-    )
-
-    try:
-        kmeans.seed = int(SEED)
-    except Exception:
-        pass
-
-    try:
-        kmeans.max_points_per_centroid = int(
+        seed=int(SEED),
+        max_points_per_centroid=int(
             FAISS_MAX_POINTS_PER_CENTROID
-        )
-    except Exception:
-        pass
+        ),
+    )
 
     kmeans.train(
         X_train
