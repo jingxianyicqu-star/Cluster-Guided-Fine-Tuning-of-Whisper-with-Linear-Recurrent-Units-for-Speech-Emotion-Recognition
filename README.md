@@ -119,7 +119,7 @@ Then run:
 python Stage3_Pseudo_Label_Prediction.py
 ```
 
-Stage 3 loads Stage 2 pseudo-labels and the Stage 1 Whisper weights. It performs masked cluster prediction without directly using emotion labels. The uploaded configuration uses batch size **8**, a **6%** token masking target, trainable Whisper Layers **8–11**, and up to **20,000 training steps**. It saves a best checkpoint selected by **`val_loss`**, as well as a last checkpoint, in `SAVING_PATH`.
+Stage 3 loads Stage 2 pseudo-labels and the Stage 1 Whisper weights. It performs masked cluster prediction without directly using emotion labels. The uploaded configuration uses batch size **16**, a **6%** token masking target, trainable Whisper Layers **8–11**, and up to **20,000 training steps**. It saves a best checkpoint selected by **`val_loss`**, as well as a last checkpoint, in `SAVING_PATH`.
 
 **Important:** The Stage 2 `INIT_CKPT` and Stage 3 `STAGE1_CKPT_PATH` defaults in the uploaded files point to different locations. Set both to the **same intended Stage 1 checkpoint** before running the two stages for a fold.
 
