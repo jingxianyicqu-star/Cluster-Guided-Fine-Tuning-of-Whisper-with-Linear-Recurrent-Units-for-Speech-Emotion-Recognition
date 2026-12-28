@@ -427,31 +427,55 @@ class LRULayer(nn.Module):
         lam = magnitude * (torch.cos(theta) + 1j * torch.sin(theta))
         return lam.to(torch.complex64)
 
+    @staticmethod
+    def _parallel_scan(u: torch.Tensor, lam: torch.Tensor) -> torch.Tensor:
+        """Inclusive scan of s[t] = lam * s[t-1] + u[t], s[-1] = 0.
+
+        u: [B, T, D], lam: [D] shared across time, output: [B, T, D].
+        Compose adjacent affine maps in parallel, then fill in the skipped
+        states on the way back up. O(T) work and O(log T) dependency depth
+        per channel. No padding, division by powers of lam, or in-place writes.
+        """
+        if u.size(1) <= 1:
+            # Keep the zero gradient to lam for a one-token sequence.
+            return u + 0.0 * lam
+
+        levels = []
+        while u.size(1) > 1:
+            levels.append((u, lam))
+            # For zero-based indices, the reduced sequence yields s[1::2].
+            # Two steps compose to (lam**2, lam * u[2i] + u[2i+1]).
+            u = lam * u[:, :-1:2, :] + u[:, 1::2, :]
+            lam = lam * lam
+
+        states = u
+        for inputs, coeff in reversed(levels):
+            odd = states
+            # s[0] = inputs[0]. All remaining even states are independent
+            # given their preceding odd states, including an unpaired tail.
+            tail = inputs[:, 2::2, :]
+            k = tail.size(1)
+            if k == 0:  # This level has exactly two time steps.
+                states = torch.cat((inputs[:, :1, :], odd), dim=1)
+                continue
+            prev = odd[:, :k, :]
+            even_tail = coeff * prev + tail
+            pairs = torch.stack((prev, even_tail), dim=2).flatten(1, 2)
+            # An even-length level ends in one additional odd state.
+            states = torch.cat((inputs[:, :1, :], pairs, odd[:, k:, :]), dim=1)
+        return states
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # Complex recurrence is intentionally outside fp16 autocast.
         ctx = torch.cuda.amp.autocast(enabled=False) if x.is_cuda else nullcontext()
 
         with ctx:
             x_f = x.float()
-            B, T, _ = x_f.shape
 
             u = self.in_proj(x_f).to(torch.complex64)
             lam = self._lambda(x_f.device)
 
-            state = torch.zeros(
-                B, self.d_state,
-                device=x_f.device,
-                dtype=torch.complex64,
-            )
-            states = torch.empty(
-                B, T, self.d_state,
-                device=x_f.device,
-                dtype=torch.complex64,
-            )
-
-            for t in range(T):
-                state = lam * state + u[:, t, :]
-                states[:, t, :] = state
+            states = self._parallel_scan(u, lam)
 
             y = self.out_proj(states.real)
             y = y + x_f * self.D
