@@ -102,7 +102,7 @@ Each entry in `all-clus.json` contains the three per-token cluster-label sequenc
 
 ### **4. Stage 3 — Cluster-Guided Fine-Tuning**
 
-Before running, edit these constants in `Stage3_Pseudo_Label_Prediction.py`:
+Before running, edit these constants in `models/Stage3.py`:
 
 - `DATADIR`: path to the audio files.
 - `LABELPATH`: Stage 2's **`all-clus.json`** (not the emotion-label JSON).
@@ -113,7 +113,7 @@ Before running, edit these constants in `Stage3_Pseudo_Label_Prediction.py`:
 Then run:
 
 ```bash
-python Stage3_Pseudo_Label_Prediction.py
+python models/Stage3.py
 ```
 
 Stage 3 loads Stage 2 pseudo-labels and the Stage 1 Whisper weights. It performs masked cluster prediction without directly using emotion labels. The uploaded configuration uses batch size **16**, a **6%** token masking target, trainable Whisper Layers **8–11**, and up to **20,000 training steps**. It saves a best checkpoint selected by **`val_loss`**, as well as a last checkpoint, in `SAVING_PATH`.
@@ -122,7 +122,7 @@ Stage 3 loads Stage 2 pseudo-labels and the Stage 1 Whisper weights. It performs
 
 ### **5. Stage 4 — Joint Whisper–LRU Fine-Tuning**
 
-Before running, edit these constants in `Stage4_Joint_Training_with_LRU.py`:
+Before running, edit these constants in `models/Stage4.py`:
 
 - `DATADIR`: path to the 16-kHz audio files.
 - `LABELPATH`: fold-specific emotion-label JSON containing both `Train` and `Test`.
@@ -133,7 +133,7 @@ Before running, edit these constants in `Stage4_Joint_Training_with_LRU.py`:
 Then run:
 
 ```bash
-python Stage4_Joint_Training_with_LRU.py
+python models/Stage4.py
 ```
 
 Stage 4 trains Whisper Layers 8–11 on IEMOCAP or 9-11 on SAVEE jointly with the **two-layer LRU, masked average pooling, and MLP**. The uploaded configuration uses batch size **16**, LRU state dimension **128**, learning rates **5e-6** (encoder) and **3e-4** (downstream), gradient accumulation of **2**, and up to **10,000 training steps**. It selects the best checkpoint using **`valid_loss`** and then attempts to evaluate that checkpoint on the external `Test` split.
