@@ -345,10 +345,6 @@ class WhisperPTAPTModule(pl.LightningModule):
             for p in layer.parameters():
                 p.requires_grad = True
 
-        # 保留原 Stage1 wrapper 的行为。
-        for p in self.whisper.encoder.layer_norm.parameters():
-            p.requires_grad = True
-
         # Learnable mask embedding
         self.mask_token = nn.Parameter(torch.zeros(d_model))
         nn.init.normal_(self.mask_token, mean=0.0, std=0.02)
