@@ -461,7 +461,6 @@ class WhisperPTAPTModule(pl.LightningModule):
     # --------------------------------------------------------
 
     @staticmethod
-        @staticmethod
     def _get_positional_embedding(
         encoder,
         input_shape,
