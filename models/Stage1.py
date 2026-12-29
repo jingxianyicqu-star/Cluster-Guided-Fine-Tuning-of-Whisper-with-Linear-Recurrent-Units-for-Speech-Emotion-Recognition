@@ -121,10 +121,6 @@ class WhisperEncoderWrapper(nn.Module):
             for p in layer.parameters():
                 p.requires_grad = True
 
-        # Kept exactly as in the original experiment.
-        for p in self.model.encoder.layer_norm.parameters():
-            p.requires_grad = True
-
     def trainable_params(self):
         return [p for p in self.parameters() if p.requires_grad]
 
