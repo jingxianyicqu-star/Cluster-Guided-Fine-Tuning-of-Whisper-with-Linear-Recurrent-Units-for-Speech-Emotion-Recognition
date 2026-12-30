@@ -1,10 +1,15 @@
-
+"""CGFT Stage 3 (IEMOCAP). One file, no changes to Stages 1, 2 or 4.
+Use --help for path overrides. --check-only runs one diagnostic without training.
+The training mask uses floor(r * L) labels per utterance. Only masked positions
+are replaced after layer 7, with mask_token + absolute_position[t].
+"""
 import argparse
 from fractions import Fraction
 import os
 import json
 import math
 import inspect
+import transformers
 
 import numpy as np
 import soundfile as sf
@@ -24,10 +29,12 @@ from transformers import WhisperModel, WhisperFeatureExtractor
 # Paths: relative to the repository root
 # ============================================================
 
-# This script is located in <repository>/models/.
-PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-
+# Supports both <repository>/models/ and the server's project-root layout.
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+PROJECT_ROOT = os.path.dirname(_SCRIPT_DIR) if os.path.basename(_SCRIPT_DIR) == "models" else _SCRIPT_DIR
 DATADIR = os.path.join(PROJECT_ROOT, "dataset", "Audio_16k")
+if not os.path.isdir(DATADIR) and os.path.isdir(os.path.join(PROJECT_ROOT, "Audio_16k")):
+    DATADIR = os.path.join(PROJECT_ROOT, "Audio_16k")
 
 # Stage 2 generated pseudo-labels for Session 1.
 LABELPATH = os.path.join(PROJECT_ROOT, "outputs", "stage2_sess1", "all-clus.json")
@@ -307,8 +314,8 @@ class WhisperPTAPTModule(pl.LightningModule):
       1. Whisper-small
       2. 加载 Stage1 Whisper 权重
       3. 冻结全部 Whisper
-      4. 解冻 encoder Layers 8-11 + encoder final LayerNorm
-      5. Layer 7 后注入 learnable mask token
+      4. 仅解冻指定 encoder 层，末端 LayerNorm 保持冻结
+      5. Layer 7 后使用 learnable mask token + 对应时间位置编码
       6. 输出 Layer 11 representation
       7. 三个 heads 预测 K=512/1024/2048 pseudo-labels
       8. 仅在 masked & valid tokens 上计算 weighted CE
@@ -471,9 +478,10 @@ class WhisperPTAPTModule(pl.LightningModule):
 
         token_length = int(input_shape[1])
 
-        positional = (
-            encoder.embed_positions.weight[:token_length]
-        )
+        table = encoder.embed_positions.weight
+        if token_length > table.size(0):
+            raise ValueError(f"[Stage3] Requested {token_length} positions, only {table.size(0)} available.")
+        positional = table[:token_length]
 
         return positional.unsqueeze(0).to(
             device=device,
@@ -482,17 +490,13 @@ class WhisperPTAPTModule(pl.LightningModule):
 
     @staticmethod
     def _build_additive_attention_mask(valid_mask_tok, dtype, device):
-        """[B,T] valid mask -> [B,1,1,T] additive attention mask。"""
+        """Block padding keys for every query. expand() returns a view."""
         if valid_mask_tok is None:
             return None
-
-        if valid_mask_tok.dtype != torch.bool:
-            valid_mask_tok = valid_mask_tok.bool()
-
-        valid_mask_tok = valid_mask_tok.to(device=device)
-        invalid = ~valid_mask_tok
-        attention_mask = invalid.to(dtype=dtype) * (-1e4)
-        return attention_mask[:, None, None, :]
+        valid = valid_mask_tok.to(device=device, dtype=torch.bool)
+        batch, steps = valid.shape
+        additive = (~valid).to(dtype=dtype) * torch.finfo(dtype).min
+        return additive[:, None, None, :].expand(batch, 1, steps, steps)
 
     @staticmethod
     def _call_encoder_layer(layer, hidden_states, attention_mask_4d=None):
@@ -502,6 +506,8 @@ class WhisperPTAPTModule(pl.LightningModule):
 
         if "attention_mask" in signature.parameters:
             kwargs["attention_mask"] = attention_mask_4d
+        elif attention_mask_4d is not None:
+            raise RuntimeError("[Stage3] Encoder layer does not expose attention_mask. Check Transformers version.")
         if "layer_head_mask" in signature.parameters:
             kwargs["layer_head_mask"] = None
         if "output_attentions" in signature.parameters:
@@ -539,8 +545,7 @@ class WhisperPTAPTModule(pl.LightningModule):
             hidden_states.device,
             hidden_states.dtype,
         )
-        if pos is not None:
-            hidden_states = hidden_states + pos
+        hidden_states = hidden_states + pos
 
         dropout_p = float(getattr(encoder, "dropout", 0.0))
         if dropout_p > 0:
@@ -582,21 +587,15 @@ class WhisperPTAPTModule(pl.LightningModule):
                 attention_mask_4d,
             )
 
-            # 完成 Layer 7 后，注入 learnable mask embedding。
-            # 使用 torch.where 避免 PyTorch 2.0.1 + CUDA 下
-            # Boolean advanced-indexing assignment 的广播问题。
             if layer_idx + 1 == MASK_INJECT_AFTER_LAYER:
-                mask_tok = mask_tok.bool()
-
-                mask_value = self.mask_token.to(
-                    device=hidden_states.device,
-                    dtype=hidden_states.dtype,
-                ).view(1, 1, -1)
-
+                # 只替换掩码有效位置。共享掩码向量不含原位置的语音内容；
+                # 重新注入同一绝对位置表的第 t 行，未掩码位置不重复加位置编码。
+                selected = mask_tok.to(device=hidden_states.device, dtype=torch.bool)
+                selected = selected & valid_mask_tok.to(device=hidden_states.device, dtype=torch.bool)
+                mask_value = self.mask_token.to(hidden_states).view(1, 1, -1)
+                replacement = mask_value + pos.to(hidden_states)  # [1, T, C]
                 hidden_states = torch.where(
-                    mask_tok.unsqueeze(-1),
-                    mask_value,
-                    hidden_states,
+                    selected.unsqueeze(-1), replacement, hidden_states
                 )
 
         return hidden_states
@@ -624,6 +623,65 @@ class WhisperPTAPTModule(pl.LightningModule):
             mask_tok,
             valid_mask_tok,
         )
+
+    @torch.no_grad()
+    def check_mask_positions(self):
+        """One training utterance in eval mode, no optimizer or checkpoint writes."""
+        self.eval()
+        rate = Fraction(str(MASK_PROB))
+        data = self.train_data.dataset
+        pick = None
+        for index in self.train_data.indices:
+            labels = data.cluster_label_dict[data.names[index]][:, :T_ENC]
+            length = int((labels != IGNORE_INDEX).all(0).sum().item())
+            budget = length * rate.numerator // rate.denominator
+            if budget >= 2:
+                pick = (index, budget)
+                if length < T_ENC:
+                    break
+        if pick is None:
+            raise RuntimeError("No training utterance has at least two masked positions at this ratio.")
+        index, budget = pick
+        wav, _, valid, names = self._collate([data[index]])
+        valid = valid.to(self.device)
+        mask = make_time_mask_tok_valid(valid)
+        if int(mask.sum().item()) != budget or (mask & ~valid).any().item():
+            raise RuntimeError("[Stage3] Invalid masked-token count or padding selected.")
+        features = self.feature_extractor(
+            wav.numpy(), sampling_rate=SAMPLE_RATE, return_tensors="pt",
+            padding="max_length", truncation=True, max_length=TARGET_SAMPLES,
+        ).input_features.to(self.device)
+        masked = self._encode_features_with_mask(features, mask, valid)[mask].float()
+        if not torch.isfinite(masked).all().item():
+            raise RuntimeError("Non-finite masked representations.")
+        difference = (masked - masked[:1]).abs().max().item()
+        variance = masked.var(dim=0, unbiased=False).mean().item()
+        print(f"[MaskCheck] file={names[0]} valid={int(valid.sum().item())} "
+              f"masked={budget} layer={OUTPUT_LAYER} max_diff={difference:.8g} "
+              f"mean_var={variance:.8g}", flush=True)
+        if difference == 0.0 or variance == 0.0:
+            raise RuntimeError("All probed masked positions have identical representations.")
+        print("[MaskCheck] PASS: the probed masked representations are distinguishable.")
+        # 仅自检时比较标准 HF 路径与手动路径；两者权重、输入完全一致。
+        encoder = self.whisper.encoder
+        kwargs = dict(output_hidden_states=True, return_dict=True)
+        if "attention_mask" in inspect.signature(encoder.forward).parameters:
+            kwargs["attention_mask"] = valid
+        native = encoder(input_features=features, **kwargs).hidden_states[OUTPUT_LAYER]
+        empty = torch.zeros_like(valid)
+        manual = self._encode_features_with_mask(features, empty, valid)
+        if not torch.isfinite(native[valid]).all() or not torch.isfinite(manual[valid]).all():
+            raise RuntimeError("Non-finite unmasked representations.")
+        delta = (native[valid].float() - manual[valid].float()).abs().max().item()
+        print(f"[PaddingCheck] native vs valid-only, unmasked layer {OUTPUT_LAYER}: max_diff={delta:.8g}")
+        if not (~valid).any().item():
+            print("[PaddingCheck] No padding in this sample. Padding behavior was not tested.")
+        elif not torch.allclose(native[valid], manual[valid], atol=1e-4, rtol=1e-4):
+            print("[PaddingCheck] WARNING: outputs differ. Check Stage 1/2 attention handling "
+                  "and Transformers version before comparing runs. Other stages were not modified.")
+        else:
+            print("[PaddingCheck] Native and valid-only paths agree on this sample.")
+        print("[Stage3] Diagnostic only. No training or checkpoint saved.")
 
     # --------------------------------------------------------
     # Collate
@@ -883,18 +941,31 @@ class WhisperPTAPTModule(pl.LightningModule):
 # ============================================================
 
 def main():
-    global MASK_PROB, SAVING_PATH, STAGE1_CKPT_PATH
+    global MASK_PROB, SAVING_PATH, STAGE1_CKPT_PATH, DATADIR, LABELPATH
     parser = argparse.ArgumentParser(description="Whisper CGFT Stage 3")
     parser.add_argument("--mask-ratio", type=float, default=MASK_PROB,
                         help="Fraction of valid tokens per utterance, e.g. 0.04, 0.06 or 0.08")
     parser.add_argument("--stage1-ckpt", default=STAGE1_CKPT_PATH)
+    parser.add_argument("--data-dir", default=DATADIR, help="Folder containing 16 kHz audio.")
+    parser.add_argument("--cluster-json", default=LABELPATH, help="Stage 2 all-clus.json.")
+    parser.add_argument("--output-dir", default=SAVING_PATH, help="Parent folder for the corrected run.")
+    parser.add_argument("--check-only", action="store_true", help="Check one training example without training.")
     args = parser.parse_args()
     if not 0 < args.mask_ratio < 1:
         parser.error("Expected 0 < --mask-ratio < 1")
-    STAGE1_CKPT_PATH = args.stage1_ckpt
+    STAGE1_CKPT_PATH = os.path.abspath(os.path.expanduser(args.stage1_ckpt))
+    DATADIR = os.path.abspath(os.path.expanduser(args.data_dir))
+    LABELPATH = os.path.abspath(os.path.expanduser(args.cluster_json))
     MASK_PROB = args.mask_ratio
-    SAVING_PATH = os.path.join(SAVING_PATH, f"exact_mask_{MASK_PROB}_seed{SEED}")
-    os.makedirs(SAVING_PATH, exist_ok=True)
+    SAVING_PATH = os.path.join(os.path.abspath(os.path.expanduser(args.output_dir)),
+                               f"posmask_exact_mask_{MASK_PROB}_seed{SEED}")
+    for path, flag in ((STAGE1_CKPT_PATH, "--stage1-ckpt"), (LABELPATH, "--cluster-json")):
+        if not os.path.isfile(path):
+            parser.error(f"File not found: {path}. Set {flag} to the correct file.")
+    if not os.path.isdir(DATADIR):
+        parser.error(f"Audio folder not found: {DATADIR}. Set --data-dir.")
+    if not args.check_only:
+        os.makedirs(SAVING_PATH, exist_ok=True)
 
     pl.seed_everything(SEED, workers=True)
     torch.backends.cudnn.deterministic = True
@@ -905,6 +976,13 @@ def main():
 
     print("[Stage3] ========================================")
     print(f"[Stage3] Whisper = {WHISPER_MODEL_NAME}")
+    print(f"[Stage3] torch={torch.__version__} transformers={transformers.__version__} "
+          f"lightning={pl.__version__} device={accelerator}")
+    print("[Stage3] Mask replacement = learned token + absolute position. Padding keys blocked.")
+    print(f"[Stage3] Audio folder = {DATADIR}")
+    print(f"[Stage3] Clusters = {LABELPATH}")
+    if not args.check_only:
+        print(f"[Stage3] Output = {SAVING_PATH}")
     print(f"[Stage3] Train Layers = {TRAIN_LAYER_START}-{TRAIN_LAYER_END}")
     print(f"[Stage3] Output Layer = {OUTPUT_LAYER}")
     print(
@@ -923,6 +1001,11 @@ def main():
     )
     print("[Stage3] Audio = <30s zero-pad, >30s center-crop")
     print("[Stage3] ========================================")
+
+    if args.check_only:
+        device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+        WhisperPTAPTModule().to(device).check_mask_positions()
+        return
 
     checkpoint_callback = ModelCheckpoint(
         dirpath=SAVING_PATH,
